@@ -17,7 +17,10 @@ interface PaymentService {
 
  */
 interface PaymentExternalSystemAdapter {
-    suspend fun performPaymentAsync(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long)
+    suspend fun performPaymentAsync(
+        paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long,
+        onSubmitted: () -> Unit,
+    )
 
     fun name(): String
 
