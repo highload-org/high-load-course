@@ -12,12 +12,17 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import org.springframework.stereotype.Service
+import ru.quipy.core.EventSourcingService
+import ru.quipy.payments.api.PaymentAggregate
+import ru.quipy.payments.config.PaymentDispatchers
 import java.util.*
 
 
 @Service
 class PaymentSystemImpl(
-    private val paymentAccounts: List<PaymentExternalSystemAdapter>
+    private val paymentAccounts: List<PaymentExternalSystemAdapter>,
+    private val paymentESService: EventSourcingService<UUID, PaymentAggregate, PaymentAggregateState>,
+    private val dispatchers: PaymentDispatchers,
 ) : PaymentService {
     companion object {
         val logger = LoggerFactory.getLogger(PaymentSystemImpl::class.java)
@@ -26,11 +31,15 @@ class PaymentSystemImpl(
     private val backgroundJob = SupervisorJob()
     private val paymentScope = CoroutineScope(backgroundJob + Dispatchers.Default)
 
-    override suspend fun submitPaymentRequest(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long) {
+    override suspend fun submitPaymentRequest(orderId: UUID, paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long) {
+        val writes = PaymentEventWrites(paymentId, paymentScope, dispatchers.eventStore)
+        writes.enqueue {
+            paymentESService.create { it.create(paymentId, orderId, amount) }
+        }
         val submitted = CompletableDeferred<Unit>()
         val task = paymentScope.launch {
             try {
-                paymentAccounts.first().performPaymentAsync(paymentId, amount, paymentStartedAt, deadline) {
+                paymentAccounts.first().performPaymentAsync(paymentId, amount, paymentStartedAt, deadline, writes) {
                     submitted.complete(Unit)
                 }
             } catch (e: CancellationException) {

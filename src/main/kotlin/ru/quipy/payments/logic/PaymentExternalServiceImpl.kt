@@ -3,10 +3,8 @@ package ru.quipy.payments.logic
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.module.kotlin.registerKotlinModule
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.future.await
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.slf4j.LoggerFactory
 import ru.quipy.common.utils.MiroRequestQueue
@@ -30,7 +28,6 @@ class PaymentExternalSystemAdapterImpl(
     private val paymentESService: EventSourcingService<UUID, PaymentAggregate, PaymentAggregateState>,
     private val paymentProviderHostPort: String,
     private val token: String,
-    private val eventStoreDispatcher: CoroutineDispatcher,
 ) : PaymentExternalSystemAdapter {
 
     companion object {
@@ -52,6 +49,7 @@ class PaymentExternalSystemAdapterImpl(
 
     override suspend fun performPaymentAsync(
         paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long,
+        writes: PaymentEventWrites,
         onSubmitted: () -> Unit,
     ) {
         var accepted = false
@@ -66,23 +64,23 @@ class PaymentExternalSystemAdapterImpl(
 
                 val transactionId = UUID.randomUUID()
                 val slot = queue.acquire(queueTimeout) {
-                    recordSubmission(paymentId, paymentStartedAt, transactionId)
+                    recordSubmission(paymentId, paymentStartedAt, transactionId, writes)
                     lastSubmission = transactionId
                 } ?: throw RetryablePaymentException("Payment queue timed out")
 
                 slot.use {
                     if (!accepted) {
-                        onSubmitted() // The caller can return its DTO as soon as submission is committed.
+                        onSubmitted() // Acknowledge enqueueing, without waiting for the database.
                         accepted = true
                     }
-                    submitPayment(paymentId, amount, transactionId, deadline, slot::start)
+                    submitPayment(paymentId, amount, transactionId, deadline, writes, slot::start)
                 }
                 return
             } catch (e: RetryablePaymentException) {
                 if (!accepted) throw e
                 // The API has already acknowledged this payment; the tester can no longer retry it for us.
                 if (deadline - now() <= requestAverageProcessingTime.toMillis() + 1000) {
-                    recordFailure(paymentId, checkNotNull(lastSubmission), e)
+                    recordFailure(paymentId, checkNotNull(lastSubmission), e, writes)
                     return
                 }
                 delay(1000)
@@ -90,14 +88,16 @@ class PaymentExternalSystemAdapterImpl(
         }
     }
 
-    private suspend fun recordSubmission(paymentId: UUID, paymentStartedAt: Long, transactionId: UUID) {
+    private fun recordSubmission(paymentId: UUID, paymentStartedAt: Long, transactionId: UUID, writes: PaymentEventWrites) {
         logger.warn("[$accountName] Submitting payment request for payment $paymentId")
 
         // Вне зависимости от исхода оплаты важно отметить что она была отправлена.
         // Это требуется сделать ВО ВСЕХ СЛУЧАЯХ, поскольку эта информация используется сервисом тестирования.
-        withContext(eventStoreDispatcher) {
+        val submittedAt = now()
+        val spentInQueue = Duration.ofMillis(submittedAt - paymentStartedAt)
+        writes.enqueue {
             paymentESService.update(paymentId) {
-                it.logSubmission(success = true, transactionId, now(), Duration.ofMillis(now() - paymentStartedAt))
+                it.logSubmission(success = true, transactionId, submittedAt, spentInQueue)
             }
         }
 
@@ -106,6 +106,7 @@ class PaymentExternalSystemAdapterImpl(
 
     private suspend fun submitPayment(
         paymentId: UUID, amount: Int, transactionId: UUID, deadline: Long,
+        writes: PaymentEventWrites,
         startRequest: suspend (() -> Unit) -> Unit,
     ) {
         val remainingMillis = deadline - now()
@@ -144,7 +145,7 @@ class PaymentExternalSystemAdapterImpl(
         } catch (e: RetryablePaymentException) {
             throw e
         } catch (e: Exception) {
-            recordFailure(paymentId, transactionId, e)
+            recordFailure(paymentId, transactionId, e, writes)
             return
         }
 
@@ -153,14 +154,15 @@ class PaymentExternalSystemAdapterImpl(
         }
 
         logger.warn("[$accountName] Payment processed for txId: $transactionId, payment: $paymentId, succeeded: ${result.result}, message: ${result.message}")
-        withContext(eventStoreDispatcher) {
+        val processedAt = now()
+        writes.enqueue {
             paymentESService.update(paymentId) {
-                it.logProcessing(result.result, now(), transactionId, reason = result.message)
+                it.logProcessing(result.result, processedAt, transactionId, reason = result.message)
             }
         }
     }
 
-    private suspend fun recordFailure(paymentId: UUID, transactionId: UUID, e: Exception) {
+    private fun recordFailure(paymentId: UUID, transactionId: UUID, e: Exception, writes: PaymentEventWrites) {
         val reason = if (e is HttpTimeoutException) {
             logger.error("[$accountName] Payment timeout for txId: $transactionId, payment: $paymentId", e)
             "Request timeout."
@@ -168,9 +170,10 @@ class PaymentExternalSystemAdapterImpl(
             logger.error("[$accountName] Payment failed for txId: $transactionId, payment: $paymentId", e)
             e.message
         }
-        withContext(eventStoreDispatcher) {
+        val processedAt = now()
+        writes.enqueue {
             paymentESService.update(paymentId) {
-                it.logProcessing(false, now(), transactionId, reason = reason)
+                it.logProcessing(false, processedAt, transactionId, reason = reason)
             }
         }
     }

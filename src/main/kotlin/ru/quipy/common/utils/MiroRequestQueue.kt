@@ -94,9 +94,10 @@ class MiroRequestQueue(
     private suspend fun waitForInterval() {
         val previous = lastSubmission ?: return
         while (true) {
+            currentCoroutineContext().ensureActive()
             val remaining = interval - previous.elapsedNow()
             if (remaining <= Duration.ZERO) return
-            delay(remaining)
+            delay(remaining.inWholeMilliseconds)
         }
     }
 }
